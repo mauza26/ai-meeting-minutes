@@ -1,0 +1,783 @@
+
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Meeting Minutes</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;padding:24px;
+  background:#f4f6f9;color:#252b36;
+  font-family:Arial,sans-serif
+}
+.container{max-width:1000px;margin:auto}
+.card{
+  background:#fff;padding:22px;border-radius:12px;
+  margin-bottom:18px;
+  box-shadow:0 2px 10px rgba(0,0,0,.05)
+}
+h2{margin-top:0}
+input,textarea{
+  width:100%;padding:12px;
+  border:1px solid #d8dce3;border-radius:7px;
+  margin:7px 0 15px;font-size:14px
+}
+button{
+  border:0;border-radius:7px;padding:12px 18px;
+  cursor:pointer;font-weight:bold;margin:4px
+}
+button:disabled{opacity:.5;cursor:not-allowed}
+.start{background:#198754;color:white}
+.stop{background:#dc3545;color:white}
+.secondary{background:#e9edf3;color:#252b36}
+.status{
+  padding:12px;background:#eef2f7;
+  border-radius:8px;margin:12px 0
+}
+.transcript{
+  background:#f8fafc;border:1px solid #e4e8ef;
+  padding:15px;border-radius:8px;min-height:200px;
+  max-height:450px;overflow-y:auto;
+  white-space:pre-wrap;line-height:1.6
+}
+.small{color:#6b7280;font-size:12px}
+.links a{display:inline-block;margin:8px 10px 0 0}
+.error{color:#dc3545;white-space:pre-wrap}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<div class="card">
+  <h2>AI Meeting Minutes</h2>
+  <p class="small">
+    Zoom Audio Capture · Google Apps Script · Gemini AI
+  </p>
+
+  <label>Judul Rapat</label>
+  <input id="title" placeholder="Contoh: Rapat Koordinasi Fakultas">
+
+  <label>Agenda Rapat</label>
+  <textarea id="agenda" rows="3"
+    placeholder="Tuliskan agenda rapat..."></textarea>
+
+  <button class="start" id="btnCreate" onclick="createMeeting()">
+    Buat Sesi Rapat
+  </button>
+
+  <div id="links" class="links"></div>
+</div>
+
+<div class="card">
+  <h3>Status Meeting</h3>
+  <div class="status" id="status">Belum ada sesi rapat.</div>
+
+  <button class="start" id="btnStart"
+    onclick="startCapture()" disabled>
+    Mulai Capture Audio
+  </button>
+
+  <button class="stop" id="btnStop"
+    onclick="stopMeeting()" disabled>
+    Stop Meeting
+  </button>
+
+
+<button class="secondary" id="btnRetry"
+  onclick="retryQueue()" disabled>
+  Ulangi Chunk Gagal
+</button>
+
+
+  <p class="small" id="captureInfo">
+    Pilih tab Zoom atau layar yang memiliki audio.
+  </p>
+</div>
+
+<div class="card">
+  <h3>Live Transcript</h3>
+  <div class="transcript" id="transcript">
+    Transkrip akan muncul di sini...
+  </div>
+</div>
+
+<div class="card">
+  <h3>Informasi Pemrosesan</h3>
+  <p id="chunkInfo">Chunk berhasil: 0</p>
+  <p id="queueInfo">Antrean: 0</p>
+  <p id="errorInfo" class="error"></p>
+</div>
+
+</div>
+
+<script>
+'use strict';
+
+/* GANTI DENGAN URL WEB APP APPS SCRIPT */
+const GAS_WEB_APP_URL =
+  'https://script.google.com/a/macros/amikom.ac.id/s/AKfycbyfZeMm7mmj_owthvSisXKiuYZAjsrFVswjo2z-CP08H1Ud2atT4sSbZHg6TdrCOqgasA/exec';
+
+const CHUNK_SECONDS = 15;
+const TARGET_RATE = 16000;
+const POLL_INTERVAL = 1200;
+const MAX_POLL_ATTEMPTS = 150;
+
+let session = null;
+let audioStream = null;
+let audioContext = null;
+let sourceNode = null;
+let processor = null;
+let muteNode = null;
+
+let buffers = [];
+let totalSamples = 0;
+let chunkNumber = 0;
+let processedCount = 0;
+
+let pendingQueue = [];
+let sending = false;
+let captureActive = false;
+let stopping = false;
+let finishStarted = false;
+
+function setStatus(message){
+  document.getElementById('status').textContent = message;
+}
+
+function setError(message){
+  document.getElementById('errorInfo').textContent =
+    message || '';
+}
+
+function appendTranscript(text){
+  const el = document.getElementById('transcript');
+
+  if(el.textContent === 'Transkrip akan muncul di sini...'){
+    el.textContent = '';
+  }
+
+  el.textContent += '\n\n' + text;
+  el.scrollTop = el.scrollHeight;
+}
+
+function updateQueue(){
+  document.getElementById('queueInfo').textContent =
+    'Antrean: ' + pendingQueue.length +
+    (sending ? ' | Sedang dikirim/diproses: 1' : '');
+}
+
+/* JSONP untuk membaca status Apps Script */
+function jsonp(params){
+  return new Promise((resolve,reject)=>{
+    const callback =
+      'gasCallback_' + Date.now() + '_' +
+      Math.floor(Math.random()*100000);
+
+    const script = document.createElement('script');
+    const query = new URLSearchParams({
+      ...params,
+      callback: callback
+    });
+
+    const timer = setTimeout(()=>{
+      cleanup();
+      reject(new Error('Waktu tunggu status Apps Script habis.'));
+    },15000);
+
+    function cleanup(){
+      clearTimeout(timer);
+      delete window[callback];
+      script.remove();
+    }
+
+    window[callback] = function(data){
+      cleanup();
+      resolve(data);
+    };
+
+    script.onerror = function(){
+      cleanup();
+      reject(new Error('Gagal membaca status dari Apps Script.'));
+    };
+
+    script.src = GAS_WEB_APP_URL + '?' + query.toString();
+    document.body.appendChild(script);
+  });
+}
+
+/* POST no-cors: hasilnya dibaca melalui JSONP */
+async function postToGas(payload){
+  await fetch(GAS_WEB_APP_URL,{
+    method:'POST',
+    mode:'no-cors',
+    headers:{
+      'Content-Type':'text/plain;charset=UTF-8'
+    },
+    body:JSON.stringify(payload)
+  });
+}
+
+/* MEMBUAT SESI */
+function createMeeting(){
+  const title = document.getElementById('title').value.trim();
+  const agenda = document.getElementById('agenda').value.trim();
+
+  if(!title){
+    alert('Judul rapat harus diisi.');
+    return;
+  }
+
+  if(!GAS_WEB_APP_URL.startsWith('https://script.google.com/')){
+    alert('Isi GAS_WEB_APP_URL terlebih dahulu dengan URL deployment Apps Script.');
+    return;
+  }
+
+  const btn = document.getElementById('btnCreate');
+  btn.disabled = true;
+  setError('');
+  setStatus('Membuat dokumen dan spreadsheet...');
+
+  googleScriptUnavailableNotice();
+
+  /* Pembuatan sesi menggunakan JSONP? Tidak.
+     Gunakan Apps Script API melalui endpoint create. */
+  createSessionViaPost(title,agenda)
+    .then(result=>{
+      session = result;
+
+      setStatus('Sesi rapat berhasil dibuat.');
+
+      document.getElementById('links').innerHTML =
+        '<a target="_blank" rel="noopener" href="' +
+        escapeAttribute(result.docUrl) +
+        '">Buka Google Docs</a>' +
+        '<a target="_blank" rel="noopener" href="' +
+        escapeAttribute(result.sheetUrl) +
+        '">Buka Spreadsheet</a>';
+
+      document.getElementById('btnStart').disabled = false;
+      btn.disabled = false;
+    })
+    .catch(error=>{
+      setStatus('Gagal membuat sesi.');
+      setError(error.message);
+      btn.disabled = false;
+    });
+}
+
+/* Membuat sesi melalui fungsi Apps Script khusus */
+async function createSessionViaPost(title,agenda){
+  /*
+   * Browser tidak dapat membaca respons POST no-cors.
+   * Untuk pembuatan sesi, gunakan Apps Script JSONP.
+   */
+  const data = await jsonp({
+    action:'create',
+    title:title,
+    agenda:agenda
+  });
+
+  if(!data || !data.success){
+    throw new Error(data && data.message
+      ? data.message
+      : 'Gagal membuat sesi.');
+  }
+
+  return data;
+}
+
+function googleScriptUnavailableNotice(){
+  // Placeholder agar pembuatan sesi tidak menggunakan google.script.run.
+}
+
+function escapeAttribute(value){
+  return String(value || '').replace(/[&<>"']/g,function(ch){
+    return {
+      '&':'&amp;',
+      '<':'&lt;',
+      '>':'&gt;',
+      '"':'&quot;',
+      "'":'&#39;'
+    }[ch];
+  });
+}
+
+/* MULAI CAPTURE */
+async function startCapture(){
+  if(!session){
+    alert('Buat sesi rapat terlebih dahulu.');
+    return;
+  }
+
+  try{
+    setError('');
+
+    audioStream =
+      await navigator.mediaDevices.getDisplayMedia({
+        video:true,
+        audio:{
+          echoCancellation:false,
+          noiseSuppression:false,
+          autoGainControl:false
+        },
+        systemAudio:'include',
+        surfaceSwitching:'include'
+      });
+
+    const audioTracks = audioStream.getAudioTracks();
+
+    if(!audioTracks.length){
+      audioStream.getTracks().forEach(t=>t.stop());
+      audioStream = null;
+
+      throw new Error(
+        'Audio track tidak ditemukan. Pilih tab Chrome Zoom ' +
+        'dan aktifkan Share tab audio, atau pilih layar yang ' +
+        'menyediakan audio.'
+      );
+    }
+
+    audioContext = new AudioContext();
+    await audioContext.resume();
+
+    sourceNode =
+      audioContext.createMediaStreamSource(
+        new MediaStream(audioTracks)
+      );
+
+    processor =
+      audioContext.createScriptProcessor(4096,1,1);
+
+    muteNode = audioContext.createGain();
+    muteNode.gain.value = 0;
+
+    sourceNode.connect(processor);
+    processor.connect(muteNode);
+    muteNode.connect(audioContext.destination);
+
+    buffers = [];
+    totalSamples = 0;
+    pendingQueue = [];
+    chunkNumber = 0;
+    processedCount = 0;
+    stopping = false;
+    finishStarted = false;
+    captureActive = true;
+
+    processor.onaudioprocess = function(event){
+      if(!captureActive) return;
+
+      const input = event.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(input.length);
+      copy.set(input);
+
+      buffers.push(copy);
+      totalSamples += copy.length;
+
+      const threshold =
+        audioContext.sampleRate * CHUNK_SECONDS;
+
+      if(totalSamples >= threshold){
+        flushAudio();
+      }
+    };
+
+    audioStream.getVideoTracks().forEach(track=>{
+      track.addEventListener('ended',()=>{
+        if(captureActive) stopMeeting();
+      });
+    });
+
+    audioStream.getAudioTracks().forEach(track=>{
+      track.addEventListener('ended',()=>{
+        if(captureActive) stopMeeting();
+      });
+    });
+
+    document.getElementById('btnStart').disabled = true;
+    document.getElementById('btnStop').disabled = false;
+
+    setStatus('Audio aktif. Merekam Zoom...');
+    document.getElementById('captureInfo').textContent =
+      'Chunk audio dikirim setiap 15 detik.';
+
+  }catch(error){
+    setStatus('Audio capture gagal.');
+    setError(error.message);
+    cleanupAudio();
+  }
+}
+
+/* GABUNG BUFFER */
+function mergeBuffers(){
+  const result = new Float32Array(totalSamples);
+  let offset = 0;
+
+  buffers.forEach(buffer=>{
+    result.set(buffer,offset);
+    offset += buffer.length;
+  });
+
+  buffers = [];
+  totalSamples = 0;
+
+  return result;
+}
+
+/* DOWNSAMPLE */
+function downsample(input,inputRate,outputRate){
+  if(inputRate === outputRate) return input;
+
+  const ratio = inputRate/outputRate;
+  const length = Math.floor(input.length/ratio);
+  const output = new Float32Array(length);
+
+  for(let i=0;i<length;i++){
+    const start = Math.floor(i*ratio);
+    const end = Math.min(
+      Math.floor((i+1)*ratio),
+      input.length
+    );
+
+    let sum = 0;
+
+    for(let j=start;j<end;j++){
+      sum += input[j];
+    }
+
+    output[i] = sum/Math.max(1,end-start);
+  }
+
+  return output;
+}
+
+/* ENCODE WAV */
+function encodeWav(samples,sampleRate){
+  const buffer = new ArrayBuffer(44 + samples.length*2);
+  const view = new DataView(buffer);
+
+  function writeString(offset,text){
+    for(let i=0;i<text.length;i++){
+      view.setUint8(offset+i,text.charCodeAt(i));
+    }
+  }
+
+  writeString(0,'RIFF');
+  view.setUint32(4,36+samples.length*2,true);
+  writeString(8,'WAVE');
+  writeString(12,'fmt ');
+  view.setUint32(16,16,true);
+  view.setUint16(20,1,true);
+  view.setUint16(22,1,true);
+  view.setUint32(24,sampleRate,true);
+  view.setUint32(28,sampleRate*2,true);
+  view.setUint16(32,2,true);
+  view.setUint16(34,16,true);
+  writeString(36,'data');
+  view.setUint32(40,samples.length*2,true);
+
+  let offset = 44;
+
+  for(let i=0;i<samples.length;i++){
+    const sample = Math.max(-1,Math.min(1,samples[i]));
+
+    view.setInt16(
+      offset,
+      sample < 0 ? sample*32768 : sample*32767,
+      true
+    );
+
+    offset += 2;
+  }
+
+  return new Uint8Array(buffer);
+}
+
+/* WAV KE BASE64 */
+function wavToBase64(wav){
+  let binary = '';
+  const step = 0x8000;
+
+  for(let i=0;i<wav.length;i+=step){
+    binary += String.fromCharCode(
+      ...wav.subarray(i,i+step)
+    );
+  }
+
+  return btoa(binary);
+}
+
+/* MASUKKAN AUDIO KE ANTREAN */
+function flushAudio(){
+  if(!totalSamples || !audioContext) return;
+
+  const merged = mergeBuffers();
+
+  const converted = downsample(
+    merged,
+    audioContext.sampleRate,
+    TARGET_RATE
+  );
+
+  if(!converted.length) return;
+
+  const wav = encodeWav(converted,TARGET_RATE);
+
+  chunkNumber++;
+
+  pendingQueue.push({
+    number:chunkNumber,
+    base64:wavToBase64(wav)
+  });
+
+  updateQueue();
+  processQueue();
+}
+
+/* KIRIM CHUNK SATU PER SATU */
+async function processQueue(){
+  if(sending || pendingQueue.length === 0){
+    updateQueue();
+    checkFinish();
+    return;
+  }
+
+  sending = true;
+  const item = pendingQueue.shift();
+  updateQueue();
+
+  try{
+    await postToGas({
+      action:'chunk',
+      docId:session.docId,
+      sheetId:session.sheetId,
+      token:session.token,
+      chunkNumber:item.number,
+      base64Audio:item.base64
+    });
+
+    const result = await waitForChunk(item.number);
+
+    if(result.status !== 'success'){
+      throw new Error(
+        result.message || 'Transkripsi chunk gagal.'
+      );
+    }
+
+    processedCount++;
+
+    document.getElementById('chunkInfo').textContent =
+      'Chunk berhasil diproses: ' + processedCount;
+
+    appendTranscript(
+      '[Chunk ' + item.number + ']\n' +
+      result.transcript
+    );
+
+  }catch(error){
+    setError(
+      'Chunk ' + item.number + ': ' + error.message
+    );
+
+    document.getElementById('btnRetry').disabled = false;
+
+    /*
+     * Jangan membuat notulensi final seolah-olah
+     * semua audio berhasil diproses.
+     */
+    pendingQueue.unshift({
+      ...item,
+      retry:true
+    });
+
+    sending = false;
+    updateQueue();
+
+    setStatus(
+      'Pemrosesan chunk gagal. Periksa error sebelum melanjutkan.'
+    );
+
+    document.getElementById('btnStop').disabled = false;
+    stopping = false;
+    return;
+  }
+
+  sending = false;
+  updateQueue();
+
+  processQueue();
+}
+
+async function waitForChunk(number){
+  for(let i=0;i<MAX_POLL_ATTEMPTS;i++){
+    const result = await jsonp({
+      action:'status',
+      sheetId:session.sheetId,
+      token:session.token,
+      chunk:number
+    });
+
+    if(result.status === 'success' || result.status === 'error'){
+      return result;
+    }
+
+    await new Promise(resolve=>
+      setTimeout(resolve,POLL_INTERVAL)
+    );
+  }
+
+  throw new Error('Timeout menunggu hasil transkripsi.');
+}
+
+/* STOP CAPTURE */
+async function stopMeeting(){
+  if(stopping || !session) return;
+
+  stopping = true;
+  captureActive = false;
+
+  setStatus('Menghentikan capture dan memproses audio terakhir...');
+
+  if(processor){
+    processor.onaudioprocess = null;
+    processor.disconnect();
+  }
+
+  if(sourceNode) sourceNode.disconnect();
+  if(muteNode) muteNode.disconnect();
+
+  /* Flush sebelum menutup AudioContext */
+  flushAudio();
+
+  if(audioStream){
+    audioStream.getTracks().forEach(track=>track.stop());
+  }
+
+  if(audioContext){
+    await audioContext.close();
+  }
+
+  audioContext = null;
+  audioStream = null;
+  processor = null;
+  sourceNode = null;
+  muteNode = null;
+
+  document.getElementById('btnStop').disabled = true;
+
+  checkFinish();
+}
+
+/* CEK SEMUA ANTREAN */
+function checkFinish(){
+  if(!stopping || sending || pendingQueue.length > 0){
+    return;
+  }
+
+  if(finishStarted) return;
+
+  finishStarted = true;
+  finishDocument();
+}
+
+/* BUAT NOTULENSI FINAL */
+async function finishDocument(){
+  setStatus('Menyusun notulensi final dengan Gemini...');
+
+  try{
+    await postToGas({
+      action:'finish',
+      docId:session.docId,
+      sheetId:session.sheetId,
+      token:session.token,
+      title:document.getElementById('title').value,
+      agenda:document.getElementById('agenda').value
+    });
+
+    let result = null;
+
+    for(let i=0;i<MAX_POLL_ATTEMPTS;i++){
+      result = await jsonp({
+        action:'finishStatus',
+        sheetId:session.sheetId,
+        token:session.token
+      });
+
+      if(result.status === 'success' || result.status === 'error'){
+        break;
+      }
+
+      await new Promise(resolve=>
+        setTimeout(resolve,POLL_INTERVAL)
+      );
+    }
+
+    if(!result || result.status !== 'success'){
+      throw new Error(
+        result && result.message
+          ? result.message
+          : 'Waktu tunggu notulensi habis.'
+      );
+    }
+
+    setStatus('Rapat selesai. Notulensi berhasil dibuat.');
+
+    appendTranscript(
+      '===== NOTULENSI FINAL =====\n\n' +
+      result.minutes
+    );
+
+    document.getElementById('links').innerHTML +=
+      '<p><a target="_blank" rel="noopener" href="' +
+      escapeAttribute(result.docUrl) +
+      '">Buka Notulensi Final</a></p>';
+
+    stopping = false;
+
+  }catch(error){
+    setStatus('Rapat berhenti, notulensi belum berhasil dibuat.');
+    setError(error.message);
+    finishStarted = false;
+    stopping = false;
+  }
+}
+
+function cleanupAudio(){
+  if(audioStream){
+    audioStream.getTracks().forEach(t=>t.stop());
+  }
+
+  if(audioContext){
+    audioContext.close();
+  }
+
+  audioStream = null;
+  audioContext = null;
+  sourceNode = null;
+  processor = null;
+  muteNode = null;
+  captureActive = false;
+}
+
+
+function retryQueue(){
+  if(!pendingQueue.length || sending) return;
+
+  setError('');
+  stopping = true;
+  finishStarted = false;
+
+  document.getElementById('btnRetry').disabled = true;
+
+  setStatus('Mengulang pengiriman chunk yang gagal...');
+  processQueue();
+}
+
+
+</script>
+</body>
+</html>
